@@ -4,6 +4,9 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'tds_list_row.dart';
+import 'tds_tab.dart';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const InventoryApp());
@@ -19,8 +22,10 @@ class InventoryApp extends StatelessWidget {
       title: '홈 소모품/청소 관리',
       theme: ThemeData(
         useMaterial3: true,
-        scaffoldBackgroundColor: const Color(0xFFF4F7FB),
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2D60C7)),
+        // 토스 디자인 시스템의 주요 배경색(Toss Light Gray) 적용
+        scaffoldBackgroundColor: const Color(0xFFF2F4F6),
+        // 토스 디자인 시스템의 주 색상(Toss Blue) 적용
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF3182F6)),
       ),
       home: const InventoryHomePage(),
     );
@@ -143,48 +148,114 @@ class InventoryHomePage extends StatefulWidget {
 class _InventoryHomePageState extends State<InventoryHomePage> {
   static const _itemsKey = 'home_items_v1';
   static const _tasksKey = 'home_tasks_v1';
+  static const _storageTimeout = Duration(seconds: 5);
 
   int _tab = 0;
   bool _loading = true;
+  bool _storageAvailable = true;
+  bool _storageWarningShown = false;
   List<Consumable> _items = const [];
   List<CleaningTask> _tasks = const [];
+  late final PageController _pageController; // 탭 슬라이드 애니메이션을 위한 컨트롤러
 
   @override
   void initState() {
     super.initState();
+    _pageController = PageController(initialPage: _tab);
     _load();
   }
 
-  Future<void> _load() async {
-    final prefs = await SharedPreferences.getInstance();
-    final loadedItems = _decodeItems(prefs.getString(_itemsKey));
-    final loadedTasks = _decodeTasks(prefs.getString(_tasksKey));
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
 
-    if (!mounted) return;
+  Future<void> _load() async {
+    var nextItems = _seedItems();
+    var nextTasks = _seedTasks();
+
+    try {
+      final prefs = await SharedPreferences.getInstance().timeout(
+        _storageTimeout,
+      );
+      final loadedItems = _decodeItems(prefs.getString(_itemsKey));
+      final loadedTasks = _decodeTasks(prefs.getString(_tasksKey));
+      nextItems = loadedItems ?? nextItems;
+      nextTasks = loadedTasks ?? nextTasks;
+
+      if (loadedItems == null || loadedTasks == null) {
+        await _persistToPrefs(prefs, nextItems, nextTasks);
+      }
+      _storageAvailable = true;
+    } catch (error, stackTrace) {
+      debugPrint('Storage load failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      _storageAvailable = false;
+    }
+
+    if (!mounted) {
+      return;
+    }
 
     setState(() {
-      _items = loadedItems ?? _seedItems();
-      _tasks = loadedTasks ?? _seedTasks();
+      _items = nextItems;
+      _tasks = nextTasks;
       _loading = false;
     });
 
-    if (loadedItems == null || loadedTasks == null) {
-      await _save();
+    if (!_storageAvailable) {
+      _showStorageWarningOnce();
     }
   }
 
   Future<void> _save() async {
-    final prefs = await SharedPreferences.getInstance();
+    try {
+      final prefs = await SharedPreferences.getInstance().timeout(
+        _storageTimeout,
+      );
+      await _persistToPrefs(prefs, _items, _tasks);
+      _storageAvailable = true;
+    } catch (error, stackTrace) {
+      debugPrint('Storage save failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      _storageAvailable = false;
+      _showStorageWarningOnce();
+    }
+  }
+
+  Future<void> _persistToPrefs(
+    SharedPreferences prefs,
+    List<Consumable> items,
+    List<CleaningTask> tasks,
+  ) async {
     await Future.wait([
       prefs.setString(
         _itemsKey,
-        jsonEncode(_items.map((e) => e.toJson()).toList()),
+        jsonEncode(items.map((e) => e.toJson()).toList()),
       ),
       prefs.setString(
         _tasksKey,
-        jsonEncode(_tasks.map((e) => e.toJson()).toList()),
+        jsonEncode(tasks.map((e) => e.toJson()).toList()),
       ),
-    ]);
+    ]).timeout(_storageTimeout);
+  }
+
+  void _showStorageWarningOnce() {
+    if (_storageWarningShown || !mounted) {
+      return;
+    }
+    _storageWarningShown = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('로컬 저장소 접근에 실패했습니다. 브라우저 설정(시크릿/보안 제한)을 확인해주세요.'),
+        ),
+      );
+    });
   }
 
   @override
@@ -198,31 +269,42 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
     return Scaffold(
       appBar: AppBar(
         title: Text(title),
-        backgroundColor: const Color(0xFFF4F7FB),
+        // 앱바 배경색도 디자인 시스템에 맞춰 변경
+        backgroundColor: const Color(0xFFF2F4F6),
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : IndexedStack(
-              index: _tab,
+          // IndexedStack 대신 PageView를 사용하여 화면 전환을 슬라이딩 애니메이션으로 처리
+          : PageView(
+              controller: _pageController,
+              onPageChanged: (index) => setState(() => _tab = index),
               children: [_dashboard(), _itemTab(), _taskTab()],
             ),
-      bottomNavigationBar: NavigationBar(
+      bottomNavigationBar: TdsTab(
+        isBottomNavigation: true,
         selectedIndex: _tab,
-        onDestinationSelected: (v) => setState(() => _tab = v),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard),
+        onChange: (v) {
+          setState(() => _tab = v);
+          _pageController.animateToPage(
+            v,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeInOut,
+          );
+        },
+        items: const [
+          TdsTabItem(
+            icon: Icons.dashboard_outlined,
+            activeIcon: Icons.dashboard,
             label: '대시보드',
           ),
-          NavigationDestination(
-            icon: Icon(Icons.inventory_2_outlined),
-            selectedIcon: Icon(Icons.inventory_2),
+          TdsTabItem(
+            icon: Icons.inventory_2_outlined,
+            activeIcon: Icons.inventory_2,
             label: '소모품',
           ),
-          NavigationDestination(
-            icon: Icon(Icons.cleaning_services_outlined),
-            selectedIcon: Icon(Icons.cleaning_services),
+          TdsTabItem(
+            icon: Icons.cleaning_services_outlined,
+            activeIcon: Icons.cleaning_services,
             label: '청소',
           ),
         ],
@@ -324,7 +406,8 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
               '${_items.length}개',
               '부족 ${lows.length}개',
               Icons.inventory_2_rounded,
-              const Color(0xFF2D60C7),
+              // 주요 지표 아이콘에 토스 블루 색상 부여
+              const Color(0xFF3182F6),
             ),
             const SizedBox(width: 12),
             metric(
@@ -344,16 +427,26 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
               .take(4)
               .map(
                 (e) => Card(
-                  child: ListTile(
-                    leading: const Icon(
+                  child: TdsListRow(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 16,
+                    ),
+                    left: const Icon(
                       Icons.warning_amber_rounded,
                       color: Color(0xFFB45309),
+                      size: 28,
                     ),
-                    title: Text(e.name),
-                    subtitle: Text('${e.location} · 최소 ${e.lowThreshold}개'),
-                    trailing: Text(
+                    contents: TdsListRowTexts(
+                      top: e.name,
+                      bottom: '${e.location} · 최소 ${e.lowThreshold}개',
+                    ),
+                    right: Text(
                       '${e.quantity}개',
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 16,
+                      ),
                     ),
                   ),
                 ),
@@ -365,14 +458,21 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
           ...urgents.take(4).map((e) {
             final days = e.dueInDays(now);
             return Card(
-              child: ListTile(
-                leading: Icon(
+              child: TdsListRow(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 16,
+                ),
+                left: Icon(
                   Icons.cleaning_services_rounded,
                   color: _dueColor(days),
+                  size: 28,
                 ),
-                title: Text(e.name),
-                subtitle: Text('${e.location} · 다음 ${_fmtDate(e.nextDue)}'),
-                trailing: _dueChip(days),
+                contents: TdsListRowTexts(
+                  top: e.name,
+                  bottom: '${e.location} · 다음 ${_fmtDate(e.nextDue)}',
+                ),
+                right: _dueChip(days),
               ),
             );
           }),
@@ -412,18 +512,23 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
       itemBuilder: (context, index) {
         final item = items[index];
         return Card(
-          child: ListTile(
-            leading: Icon(
+          child: TdsListRow(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            left: Icon(
               item.isLow
                   ? Icons.warning_amber_rounded
                   : Icons.inventory_2_rounded,
               color: item.isLow
                   ? const Color(0xFFB45309)
-                  : const Color(0xFF2D60C7),
+                  // 정상 상태일 때 토스 블루 색상 적용
+                  : const Color(0xFF3182F6),
+              size: 28,
             ),
-            title: Text(item.name),
-            subtitle: Text('${item.location} · 최소 ${item.lowThreshold}개'),
-            trailing: Row(
+            contents: TdsListRowTexts(
+              top: item.name,
+              bottom: '${item.location} · 최소 ${item.lowThreshold}개',
+            ),
+            right: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 IconButton(
@@ -432,7 +537,10 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
                 ),
                 Text(
                   '${item.quantity}',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 16,
+                  ),
                 ),
                 IconButton(
                   onPressed: () => _changeQty(item, 1),
@@ -471,14 +579,18 @@ class _InventoryHomePageState extends State<InventoryHomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ListTile(
-                  leading: Icon(
+                TdsListRow(
+                  padding: const EdgeInsets.fromLTRB(6, 8, 6, 8),
+                  left: Icon(
                     Icons.cleaning_services_rounded,
                     color: _dueColor(days),
+                    size: 28,
                   ),
-                  title: Text(task.name),
-                  subtitle: Text('${task.location} · 주기 ${task.cycleDays}일'),
-                  trailing: Row(
+                  contents: TdsListRowTexts(
+                    top: task.name,
+                    bottom: '${task.location} · 주기 ${task.cycleDays}일',
+                  ),
+                  right: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       _dueChip(days),
